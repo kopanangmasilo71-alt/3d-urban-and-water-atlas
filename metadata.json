@@ -1,0 +1,6 @@
+{
+  "name": "Maseru 3D Urban & Water Atlas",
+  "description": "Interactive 3D topographical visualization of Maseru city landmarks, urban planning zones, and field-verified water infrastructure with live coordinate upload.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
