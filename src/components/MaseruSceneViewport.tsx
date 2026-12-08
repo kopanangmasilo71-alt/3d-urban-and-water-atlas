@@ -8,23 +8,12 @@ import {
   groundHeightAt,
   latLngToWorldXZ,
   worldXZToLatLng,
-  type CoordinateSubmission,
-  type MaseruLandmark,
+  type NetworkNode,
+  type NetworkPipe,
 } from '../shared/maseruGis.ts';
-import { buildMaseruLandmarks } from '../three/landmarks.ts';
-import { createLandmarkMaterialPalette, detectSoftwareWebGL } from '../three/materials.ts';
-import { buildMaseruTerrain, type TerrainColorMode } from '../three/terrain.ts';
-import { buildWaterNetwork } from '../three/waterNetwork.ts';
-
-export type LightingPreset = 'day' | 'golden' | 'blueprint';
-
-export interface SceneLayersState {
-  contours: boolean;
-  waterNetwork: boolean;
-  landmarks: boolean;
-  urbanBlocks: boolean;
-  fieldPins: boolean;
-}
+import { detectSoftwareWebGL } from '../three/materials.ts';
+import { buildMaseruTerrain } from '../three/terrain.ts';
+import { buildWaterNetwork, type AtlasViewMode } from '../three/waterNetwork.ts';
 
 export interface CameraTargetRequest {
   lat: number;
@@ -34,17 +23,16 @@ export interface CameraTargetRequest {
 }
 
 interface MaseruSceneViewportProps {
-  submissions: CoordinateSubmission[];
-  layers: SceneLayersState;
-  terrainMode: TerrainColorMode;
-  lightingPreset: LightingPreset;
-  selectedLandmarkId: string | null;
-  selectedPinId: string | null;
+  nodes: NetworkNode[];
+  pipes: NetworkPipe[];
+  viewMode: AtlasViewMode;
+  selectedNodeId: string | null;
+  selectedPipeId: string | null;
   cameraRequest: CameraTargetRequest | null;
   pickTerrainMode: boolean;
-  onSelectLandmark: (landmark: MaseruLandmark) => void;
-  onSelectPin: (submission: CoordinateSubmission) => void;
-  onPickTerrainCoordinate: (coord: { lat: number; lng: number; elevationMeters: number }) => void;
+  onSelectNode: (node: NetworkNode) => void;
+  onSelectPipe: (pipe: NetworkPipe) => void;
+  onPickTerrainLocation: (coord: { lat: number; lng: number; elevationMeters: number }) => void;
   onHoverCoordsChange?: (coord: { lat: number; lng: number; elevationMeters: number } | null) => void;
 }
 
@@ -52,54 +40,52 @@ const _desiredPos = new THREE.Vector3();
 const _desiredTarget = new THREE.Vector3();
 
 export function MaseruSceneViewport({
-  submissions,
-  layers,
-  terrainMode,
-  lightingPreset,
-  selectedLandmarkId,
-  selectedPinId,
+  nodes,
+  pipes,
+  viewMode,
+  selectedNodeId,
+  selectedPipeId,
   cameraRequest,
   pickTerrainMode,
-  onSelectLandmark,
-  onSelectPin,
-  onPickTerrainCoordinate,
+  onSelectNode,
+  onSelectPipe,
+  onPickTerrainLocation,
   onHoverCoordsChange,
 }: MaseruSceneViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
-  // Mutable refs so React UI updates never tear down WebGL
   const callbacksRef = useRef({
-    onSelectLandmark,
-    onSelectPin,
-    onPickTerrainCoordinate,
+    onSelectNode,
+    onSelectPipe,
+    onPickTerrainLocation,
     onHoverCoordsChange,
   });
   callbacksRef.current = {
-    onSelectLandmark,
-    onSelectPin,
-    onPickTerrainCoordinate,
+    onSelectNode,
+    onSelectPipe,
+    onPickTerrainLocation,
     onHoverCoordsChange,
   };
 
   const stateRef = useRef({
-    layers,
-    selectedLandmarkId,
-    selectedPinId,
     pickTerrainMode,
+    viewMode,
   });
   stateRef.current = {
-    layers,
-    selectedLandmarkId,
-    selectedPinId,
     pickTerrainMode,
+    viewMode,
   };
 
   const sceneApiRef = useRef<{
-    applyLayers: (l: SceneLayersState) => void;
-    applyTerrainMode: (m: TerrainColorMode) => void;
-    applyLighting: (p: LightingPreset) => void;
-    syncSubmissions: (subs: CoordinateSubmission[], selectedId: string | null) => void;
+    applyViewMode: (mode: AtlasViewMode) => void;
+    syncNetwork: (
+      n: NetworkNode[],
+      p: NetworkPipe[],
+      selNode: string | null,
+      selPipe: string | null,
+      mode: AtlasViewMode,
+    ) => void;
     flyTo: (lat: number, lng: number, offset?: [number, number, number]) => void;
   } | null>(null);
 
@@ -152,12 +138,11 @@ export function MaseruSceneViewport({
     controls.dampingFactor = 0.06;
     controls.maxPolarAngle = Math.PI / 2.08;
     controls.minPolarAngle = 0.14;
-    controls.minDistance = 12;
+    controls.minDistance = 10;
     controls.maxDistance = 185;
     controls.target.set(0, 2.5, 2);
     controls.update();
 
-    // 3-Point Warm/Cool Outdoor Lighting Rig
     const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x7c6f5b, 0.72);
     scene.add(hemiLight);
 
@@ -179,24 +164,22 @@ export function MaseruSceneViewport({
     rimLight.position.set(-75, 42, -68);
     scene.add(rimLight);
 
-    // Procedural Materials, Terrain, Landmarks & Water Network
-    const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const palette = createLandmarkMaterialPalette(maxAniso, isSoftwareGl);
-    const terrain = buildMaseruTerrain(palette);
-    const landmarks = buildMaseruLandmarks(palette);
+    const terrain = buildMaseruTerrain();
     const waterNet = buildWaterNetwork();
 
-    scene.add(terrain.group, landmarks.group, waterNet.pipelinesGroup, waterNet.pinsGroup);
+    scene.add(
+      terrain.group,
+      terrain.topologyGrid,
+      waterNet.nodesGroup,
+      waterNet.pipesGroup,
+    );
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
 
-    // Camera flight state
     let flightActive = false;
     let lastTime = performance.now();
-
-    // Render-on-demand loop with Software WebGL pacing
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
@@ -254,9 +237,8 @@ export function MaseruSceneViewport({
         }
 
         const didUpdate = controls.update();
-        if (didUpdate && !isSoftwareGl && controls.enableDamping) {
-          // Allow damping tail to settle smoothly
-          if (flightActive) renderDirty = true;
+        if (didUpdate && !isSoftwareGl && controls.enableDamping && flightActive) {
+          renderDirty = true;
         }
 
         renderer.render(scene, camera);
@@ -279,7 +261,6 @@ export function MaseruSceneViewport({
     controls.addEventListener('start', onControlsStart);
     controls.addEventListener('change', onControlsChange);
 
-    // Raycasting on dedicated layer 1 (landmarks + coordinate pins) + terrain hover/pick
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
@@ -302,21 +283,16 @@ export function MaseruSceneViewport({
 
       updatePointer(ev);
 
-      if (!stateRef.current.pickTerrainMode) {
+      if (stateRef.current.pickTerrainMode && stateRef.current.viewMode === 'terrain') {
+        renderer.domElement.style.cursor = 'crosshair';
+      } else {
         raycaster.layers.set(1);
         raycaster.setFromCamera(pointer, camera);
-        const targets = [...waterNet.pinHitMeshes, ...landmarks.hitMeshes];
-        const hits = raycaster.intersectObjects(targets, false);
-        if (hits.length > 0) {
-          renderer.domElement.style.cursor = 'pointer';
-        } else {
-          renderer.domElement.style.cursor = 'grab';
-        }
-      } else {
-        renderer.domElement.style.cursor = 'crosshair';
+        const hits = raycaster.intersectObjects(waterNet.hitMeshes, false);
+        renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : 'grab';
       }
 
-      if (callbacksRef.current.onHoverCoordsChange) {
+      if (callbacksRef.current.onHoverCoordsChange && stateRef.current.viewMode === 'terrain') {
         raycaster.layers.set(0);
         raycaster.setFromCamera(pointer, camera);
         const terrainHits = raycaster.intersectObject(terrain.terrainMesh, false);
@@ -340,32 +316,39 @@ export function MaseruSceneViewport({
 
       updatePointer(ev);
 
-      if (stateRef.current.pickTerrainMode || ev.shiftKey) {
+      // Check node/pipe clicks first unless explicitly picking terrain coordinates
+      if (!stateRef.current.pickTerrainMode) {
+        raycaster.layers.set(1);
+        raycaster.setFromCamera(pointer, camera);
+        const hits = raycaster.intersectObjects(waterNet.hitMeshes, false);
+        if (hits.length > 0) {
+          const data = hits[0].object.userData;
+          if (data?.kind === 'node' && data.node) {
+            callbacksRef.current.onSelectNode(data.node);
+            return;
+          }
+          if (data?.kind === 'pipe' && data.pipe) {
+            callbacksRef.current.onSelectPipe(data.pipe);
+            return;
+          }
+        }
+      }
+
+      if (
+        (stateRef.current.pickTerrainMode || ev.shiftKey) &&
+        stateRef.current.viewMode === 'terrain'
+      ) {
         raycaster.layers.set(0);
         raycaster.setFromCamera(pointer, camera);
         const terrainHits = raycaster.intersectObject(terrain.terrainMesh, false);
         if (terrainHits.length > 0) {
           const pt = terrainHits[0].point;
           const ll = worldXZToLatLng(pt.x, pt.z);
-          callbacksRef.current.onPickTerrainCoordinate({
+          callbacksRef.current.onPickTerrainLocation({
             lat: Number(ll.lat.toFixed(6)),
             lng: Number(ll.lng.toFixed(6)),
             elevationMeters: Math.round(elevationMetersAtXZ(pt.x, pt.z)),
           });
-        }
-        return;
-      }
-
-      raycaster.layers.set(1);
-      raycaster.setFromCamera(pointer, camera);
-      const targets = [...waterNet.pinHitMeshes, ...landmarks.hitMeshes];
-      const hits = raycaster.intersectObjects(targets, false);
-      if (hits.length > 0) {
-        const data = hits[0].object.userData;
-        if (data?.kind === 'pin' && data.submission) {
-          callbacksRef.current.onSelectPin(data.submission);
-        } else if (data?.kind === 'landmark' && data.landmark) {
-          callbacksRef.current.onSelectLandmark(data.landmark);
         }
       }
     };
@@ -397,72 +380,42 @@ export function MaseruSceneViewport({
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     sceneApiRef.current = {
-      applyLayers: (nextLayers: SceneLayersState) => {
-        terrain.contourLines.visible = nextLayers.contours;
-        waterNet.pipelinesGroup.visible = nextLayers.waterNetwork;
-        landmarks.group.visible = nextLayers.landmarks;
-        terrain.urbanBlocksGroup.visible = nextLayers.urbanBlocks;
-        waterNet.pinsGroup.visible = nextLayers.fieldPins;
-        requestRender();
-      },
-      applyTerrainMode: (mode: TerrainColorMode) => {
-        terrain.setTerrainColorMode(mode);
-        requestRender();
-      },
-      applyLighting: (preset: LightingPreset) => {
-        if (preset === 'day') {
+      applyViewMode: (mode: AtlasViewMode) => {
+        const isTopology = mode === 'topology';
+        terrain.group.visible = !isTopology;
+        terrain.topologyGrid.visible = isTopology;
+        if (isTopology) {
+          scene.background = new THREE.Color(0x07121e);
+          scene.fog = new THREE.FogExp2(0x07121e, 0.0022);
+        } else {
           scene.background = new THREE.Color(0xd7e7f2);
           scene.fog = new THREE.FogExp2(0xd7e7f2, 0.0038);
-          keyLight.color.setHex(0xfff1d6);
-          keyLight.intensity = 1.85;
-          keyLight.position.set(68, 92, 54);
-          hemiLight.color.setHex(0xdbeafe);
-          hemiLight.groundColor.setHex(0x7c6f5b);
-          hemiLight.intensity = 0.72;
-          renderer.toneMappingExposure = 1.08;
-        } else if (preset === 'golden') {
-          scene.background = new THREE.Color(0xe6ccb5);
-          scene.fog = new THREE.FogExp2(0xe6ccb5, 0.0044);
-          keyLight.color.setHex(0xffb870);
-          keyLight.intensity = 2.05;
-          keyLight.position.set(-85, 34, 48);
-          hemiLight.color.setHex(0xfde68a);
-          hemiLight.groundColor.setHex(0x4a3b32);
-          hemiLight.intensity = 0.62;
-          renderer.toneMappingExposure = 1.04;
-        } else {
-          scene.background = new THREE.Color(0x091624);
-          scene.fog = new THREE.FogExp2(0x091624, 0.0042);
-          keyLight.color.setHex(0xe0f2fe);
-          keyLight.intensity = 1.35;
-          keyLight.position.set(55, 96, 45);
-          hemiLight.color.setHex(0x38bdf8);
-          hemiLight.groundColor.setHex(0x0f172a);
-          hemiLight.intensity = 0.68;
-          renderer.toneMappingExposure = 1.12;
         }
         requestRender();
       },
-      syncSubmissions: (subs: CoordinateSubmission[], selectedId: string | null) => {
-        waterNet.updateSubmissions(subs, selectedId);
+      syncNetwork: (
+        n: NetworkNode[],
+        p: NetworkPipe[],
+        selNode: string | null,
+        selPipe: string | null,
+        mode: AtlasViewMode,
+      ) => {
+        waterNet.updateNetwork(n, p, selNode, selPipe, mode);
         requestRender();
       },
-      flyTo: (lat: number, lng: number, offset: [number, number, number] = [20, 15, 22]) => {
+      flyTo: (lat: number, lng: number, offset: [number, number, number] = [18, 14, 20]) => {
         const clamped = clampLatLngToMaseru(lat, lng);
         const { x, z } = latLngToWorldXZ(clamped.lat, clamped.lng);
         const y = groundHeightAt(x, z);
-        _desiredTarget.set(x, y + 1.2, z);
+        _desiredTarget.set(x, y + 1.0, z);
         _desiredPos.set(x + offset[0], y + offset[1], z + offset[2]);
         flightActive = true;
         requestRender();
       },
     };
 
-    // Initial sync
-    sceneApiRef.current.applyLayers(layers);
-    sceneApiRef.current.applyTerrainMode(terrainMode);
-    sceneApiRef.current.applyLighting(lightingPreset);
-    sceneApiRef.current.syncSubmissions(submissions, selectedPinId);
+    sceneApiRef.current.applyViewMode(viewMode);
+    sceneApiRef.current.syncNetwork(nodes, pipes, selectedNodeId, selectedPipeId, viewMode);
     requestRender();
 
     return () => {
@@ -480,9 +433,7 @@ export function MaseruSceneViewport({
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       envTarget.dispose();
       terrain.dispose();
-      landmarks.dispose();
       waterNet.dispose();
-      palette.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -493,20 +444,9 @@ export function MaseruSceneViewport({
   }, []);
 
   useEffect(() => {
-    sceneApiRef.current?.applyLayers(layers);
-  }, [layers]);
-
-  useEffect(() => {
-    sceneApiRef.current?.applyTerrainMode(terrainMode);
-  }, [terrainMode]);
-
-  useEffect(() => {
-    sceneApiRef.current?.applyLighting(lightingPreset);
-  }, [lightingPreset]);
-
-  useEffect(() => {
-    sceneApiRef.current?.syncSubmissions(submissions, selectedPinId);
-  }, [submissions, selectedPinId]);
+    sceneApiRef.current?.applyViewMode(viewMode);
+    sceneApiRef.current?.syncNetwork(nodes, pipes, selectedNodeId, selectedPipeId, viewMode);
+  }, [viewMode, nodes, pipes, selectedNodeId, selectedPipeId]);
 
   useEffect(() => {
     if (!cameraRequest) return;
@@ -516,14 +456,12 @@ export function MaseruSceneViewport({
   return (
     <div className="relative w-full h-full overflow-hidden bg-slate-950">
       <div ref={mountRef} className="w-full h-full" />
-
       {webglUnavailable && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950 p-6 text-center">
           <div className="max-w-md rounded-xl border border-slate-800 bg-slate-900 p-6">
             <h2 className="text-lg font-semibold text-white">3D Viewport Unavailable</h2>
             <p className="mt-2 text-sm text-slate-400">
-              WebGL rendering could not be initialized in this browser session. You can still upload
-              and inspect Maseru coordinates via the Upload Portal and Submissions log.
+              WebGL rendering could not be initialized in this browser session.
             </p>
           </div>
         </div>
