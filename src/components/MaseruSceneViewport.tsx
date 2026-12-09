@@ -13,7 +13,12 @@ import {
 } from '../shared/maseruGis.ts';
 import { detectSoftwareWebGL } from '../three/materials.ts';
 import { buildMaseruTerrain } from '../three/terrain.ts';
-import { buildWaterNetwork, type AtlasViewMode } from '../three/waterNetwork.ts';
+import {
+  buildWaterNetwork,
+  buildWorkerLocationMarker,
+  type AtlasViewMode,
+  type WorkerLocationPoint,
+} from '../three/waterNetwork.ts';
 
 export interface CameraTargetRequest {
   lat: number;
@@ -30,6 +35,7 @@ interface MaseruSceneViewportProps {
   selectedPipeId: string | null;
   cameraRequest: CameraTargetRequest | null;
   pickTerrainMode: boolean;
+  workerLocation?: WorkerLocationPoint | null;
   onSelectNode: (node: NetworkNode) => void;
   onSelectPipe: (pipe: NetworkPipe) => void;
   onPickTerrainLocation: (coord: { lat: number; lng: number; elevationMeters: number }) => void;
@@ -47,6 +53,7 @@ export function MaseruSceneViewport({
   selectedPipeId,
   cameraRequest,
   pickTerrainMode,
+  workerLocation = null,
   onSelectNode,
   onSelectPipe,
   onPickTerrainLocation,
@@ -86,6 +93,7 @@ export function MaseruSceneViewport({
       selPipe: string | null,
       mode: AtlasViewMode,
     ) => void;
+    syncWorkerLocation: (loc: WorkerLocationPoint | null, mode: AtlasViewMode) => void;
     flyTo: (lat: number, lng: number, offset?: [number, number, number]) => void;
   } | null>(null);
 
@@ -138,7 +146,7 @@ export function MaseruSceneViewport({
     controls.dampingFactor = 0.06;
     controls.maxPolarAngle = Math.PI / 2.08;
     controls.minPolarAngle = 0.14;
-    controls.minDistance = 10;
+    controls.minDistance = 3.5;
     controls.maxDistance = 185;
     controls.target.set(0, 2.5, 2);
     controls.update();
@@ -166,12 +174,14 @@ export function MaseruSceneViewport({
 
     const terrain = buildMaseruTerrain();
     const waterNet = buildWaterNetwork();
+    const workerMarker = buildWorkerLocationMarker();
 
     scene.add(
       terrain.group,
       terrain.topologyGrid,
       waterNet.nodesGroup,
       waterNet.pipesGroup,
+      workerMarker.group,
     );
 
     if (!isSoftwareGl) {
@@ -312,7 +322,7 @@ export function MaseruSceneViewport({
 
     const onPointerUp = (ev: PointerEvent) => {
       const moved = Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y);
-      if (moved > 6) return;
+      if (moved > 10) return;
 
       updatePointer(ev);
 
@@ -367,6 +377,9 @@ export function MaseruSceneViewport({
       requestRender();
     };
     window.addEventListener('resize', onResize);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => onResize()) : null;
+    resizeObserver?.observe(container);
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
@@ -403,6 +416,10 @@ export function MaseruSceneViewport({
         waterNet.updateNetwork(n, p, selNode, selPipe, mode);
         requestRender();
       },
+      syncWorkerLocation: (loc: WorkerLocationPoint | null, mode: AtlasViewMode) => {
+        workerMarker.update(loc, mode);
+        requestRender();
+      },
       flyTo: (lat: number, lng: number, offset: [number, number, number] = [18, 14, 20]) => {
         const clamped = clampLatLngToMaseru(lat, lng);
         const { x, z } = latLngToWorldXZ(clamped.lat, clamped.lng);
@@ -416,6 +433,7 @@ export function MaseruSceneViewport({
 
     sceneApiRef.current.applyViewMode(viewMode);
     sceneApiRef.current.syncNetwork(nodes, pipes, selectedNodeId, selectedPipeId, viewMode);
+    sceneApiRef.current.syncWorkerLocation(workerLocation, viewMode);
     requestRender();
 
     return () => {
@@ -423,6 +441,7 @@ export function MaseruSceneViewport({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      resizeObserver?.disconnect();
       controls.removeEventListener('start', onControlsStart);
       controls.removeEventListener('change', onControlsChange);
       controls.dispose();
@@ -434,6 +453,7 @@ export function MaseruSceneViewport({
       envTarget.dispose();
       terrain.dispose();
       waterNet.dispose();
+      workerMarker.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -446,7 +466,8 @@ export function MaseruSceneViewport({
   useEffect(() => {
     sceneApiRef.current?.applyViewMode(viewMode);
     sceneApiRef.current?.syncNetwork(nodes, pipes, selectedNodeId, selectedPipeId, viewMode);
-  }, [viewMode, nodes, pipes, selectedNodeId, selectedPipeId]);
+    sceneApiRef.current?.syncWorkerLocation(workerLocation, viewMode);
+  }, [viewMode, nodes, pipes, selectedNodeId, selectedPipeId, workerLocation]);
 
   useEffect(() => {
     if (!cameraRequest) return;
@@ -454,13 +475,13 @@ export function MaseruSceneViewport({
   }, [cameraRequest]);
 
   return (
-    <div className="relative w-full h-full overflow-hidden bg-slate-950">
-      <div ref={mountRef} className="w-full h-full" />
+    <div className="relative w-full h-full overflow-hidden bg-slate-200 touch-none">
+      <div ref={mountRef} className="w-full h-full touch-none" />
       {webglUnavailable && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950 p-6 text-center">
-          <div className="max-w-md rounded-xl border border-slate-800 bg-slate-900 p-6">
-            <h2 className="text-lg font-semibold text-white">3D Viewport Unavailable</h2>
-            <p className="mt-2 text-sm text-slate-400">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-100 p-6 text-center">
+          <div className="max-w-md rounded-xl border border-slate-300 bg-white p-6 shadow-sm">
+            <h2 className="text-lg font-bold text-slate-950">3D Viewport Unavailable</h2>
+            <p className="mt-2 text-sm text-slate-700">
               WebGL rendering could not be initialized in this browser session.
             </p>
           </div>

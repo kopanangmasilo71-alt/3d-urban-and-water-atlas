@@ -9,6 +9,18 @@ import {
 
 export type AtlasViewMode = 'terrain' | 'topology';
 
+export interface WorkerLocationPoint {
+  lat: number;
+  lng: number;
+  accuracyMeters?: number | null;
+}
+
+export interface WorkerLocationMarkerResult {
+  group: THREE.Group;
+  update: (location: WorkerLocationPoint | null, viewMode: AtlasViewMode) => void;
+  dispose: () => void;
+}
+
 export interface WaterNetworkBuildResult {
   nodesGroup: THREE.Group;
   pipesGroup: THREE.Group;
@@ -294,6 +306,122 @@ export function buildWaterNetwork(): WaterNetworkBuildResult {
     updateNetwork,
     dispose: () => {
       clearAll();
+    },
+  };
+}
+
+export function buildWorkerLocationMarker(): WorkerLocationMarkerResult {
+  const group = new THREE.Group();
+  group.name = 'wasco-worker-location';
+  group.visible = false;
+
+  const accuracyDiscGeo = new THREE.CircleGeometry(1, 36);
+  accuracyDiscGeo.rotateX(-Math.PI / 2);
+  const accuracyDiscMat = new THREE.MeshBasicMaterial({
+    color: 0x3b82f6,
+    transparent: true,
+    opacity: 0.2,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const accuracyDisc = new THREE.Mesh(accuracyDiscGeo, accuracyDiscMat);
+  accuracyDisc.position.y = 0.07;
+
+  const accuracyRingGeo = new THREE.RingGeometry(0.92, 1.0, 36);
+  accuracyRingGeo.rotateX(-Math.PI / 2);
+  const accuracyRingMat = new THREE.MeshBasicMaterial({
+    color: 0x60a5fa,
+    transparent: true,
+    opacity: 0.9,
+    side: THREE.DoubleSide,
+  });
+  const accuracyRing = new THREE.Mesh(accuracyRingGeo, accuracyRingMat);
+  accuracyRing.position.y = 0.09;
+
+  const baseGeo = new THREE.CylinderGeometry(0.75, 0.85, 0.2, 24);
+  baseGeo.translate(0, 0.14, 0);
+  const whiteMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    roughness: 0.25,
+    metalness: 0.15,
+    emissive: 0x1e3a8a,
+    emissiveIntensity: 0.2,
+  });
+  const base = new THREE.Mesh(baseGeo, whiteMat);
+  base.castShadow = true;
+
+  const domeGeo = new THREE.SphereGeometry(0.55, 22, 16);
+  domeGeo.translate(0, 0.42, 0);
+  const blueMat = new THREE.MeshPhysicalMaterial({
+    color: 0x2563eb,
+    roughness: 0.2,
+    metalness: 0.3,
+    clearcoat: 0.75,
+    emissive: 0x1d4ed8,
+    emissiveIntensity: 0.65,
+  });
+  const dome = new THREE.Mesh(domeGeo, blueMat);
+  dome.castShadow = true;
+
+  const mastGeo = new THREE.CylinderGeometry(0.06, 0.06, 2.2, 10);
+  mastGeo.translate(0, 1.75, 0);
+  const mast = new THREE.Mesh(mastGeo, whiteMat);
+
+  const beaconGeo = new THREE.OctahedronGeometry(0.42, 0);
+  beaconGeo.translate(0, 3.05, 0);
+  const beaconMat = new THREE.MeshPhysicalMaterial({
+    color: 0x60a5fa,
+    roughness: 0.15,
+    metalness: 0.25,
+    clearcoat: 0.8,
+    emissive: 0x2563eb,
+    emissiveIntensity: 0.85,
+  });
+  const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+  beacon.castShadow = true;
+
+  group.add(accuracyDisc, accuracyRing, base, dome, mast, beacon);
+
+  const disposables: Array<{ dispose: () => void }> = [
+    accuracyDiscGeo,
+    accuracyDiscMat,
+    accuracyRingGeo,
+    accuracyRingMat,
+    baseGeo,
+    whiteMat,
+    domeGeo,
+    blueMat,
+    mastGeo,
+    beaconGeo,
+    beaconMat,
+  ];
+
+  const update = (location: WorkerLocationPoint | null, viewMode: AtlasViewMode) => {
+    if (!location || !Number.isFinite(location.lat) || !Number.isFinite(location.lng)) {
+      group.visible = false;
+      return;
+    }
+
+    const clamped = clampLatLngToMaseru(location.lat, location.lng);
+    const { x, z } = latLngToWorldXZ(clamped.lat, clamped.lng);
+    const y = viewMode === 'terrain' ? groundHeightAt(x, z) : groundHeightAt(x, z) * 0.65 + 0.5;
+    group.position.set(x, y, z);
+
+    const accMeters =
+      typeof location.accuracyMeters === 'number' && Number.isFinite(location.accuracyMeters)
+        ? location.accuracyMeters
+        : 35;
+    const radius = Math.max(1.4, Math.min(7.5, accMeters / 35));
+    accuracyDisc.scale.set(radius, radius, 1);
+    accuracyRing.scale.set(radius, radius, 1);
+    group.visible = true;
+  };
+
+  return {
+    group,
+    update,
+    dispose: () => {
+      disposables.forEach((d) => d.dispose());
     },
   };
 }
